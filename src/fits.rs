@@ -1,20 +1,26 @@
-//! Minimal FITS reader: the image in the primary HDU of a `.fits` / `.fit` /
-//! `.fts` file, as written by PixInsight, N.I.N.A., Siril, APT, SharpCap and
-//! most capture software.
+//! FITS reader: the first image in a `.fits` / `.fit` / `.fts` file, as
+//! written by PixInsight, N.I.N.A., Siril, APT, SharpCap and most capture
+//! software. Parsing and decoding are done by `fitsio-pure` (pure Rust).
 //!
 //! Supported: BITPIX 8, 16, 32, 64, -32, -64; NAXIS = 2 (mono) or 3 with
-//! NAXIS3 = 1 or 3 (RGB planes); BZERO / BSCALE; ROWORDER. Not supported:
-//! images stored in extensions, tile-compressed (`.fz`) files, BINTABLEs.
+//! NAXIS3 = 1 or 3 (RGB planes); BZERO / BSCALE; ROWORDER; the image in the
+//! primary HDU, else the first image extension, tile-compressed (RICE_1,
+//! GZIP_1, HCOMPRESS_1, PLIO_1) included.
 //!
 //! The decoded image is handed over as [`XisfImageData`] so the rest of the
 //! pipeline is shared with XISF.
 
+use std::borrow::Cow;
 use std::path::Path;
+
+use fitsio_pure::hdu::{parse_fits, Hdu, HduInfo};
+use fitsio_pure::header::Card;
+use fitsio_pure::image::{read_image_data, serialize_image};
+use fitsio_pure::value::Value;
 
 use crate::xisf::{SampleFormat, XisfError, XisfImageData};
 
 const BLOCK: usize = 2880;
-const CARD: usize = 80;
 
 type Result<T> = std::result::Result<T, XisfError>;
 
@@ -35,23 +41,47 @@ pub fn parse(bytes: &[u8]) -> Result<XisfImageData> {
         bail!("Not a FITS file (missing SIMPLE card).");
     }
 
-    let header = Header::parse(bytes)?;
-
-    if header.bool("SIMPLE") != Some(true) {
+    let fits = parse_fits(bytes).map_err(|e| XisfError(format!("Invalid FITS file: {e}")))?;
+    let primary = fits.primary();
+    if Header::find(&primary.cards, "SIMPLE") != Some(Value::Logical(true)) {
         bail!("Non-standard FITS file (SIMPLE is not T).");
     }
-    let bitpix = header.int("BITPIX").ok_or_else(|| XisfError("BITPIX missing".into()))?;
-    let naxis = header.int("NAXIS").ok_or_else(|| XisfError("NAXIS missing".into()))?;
 
-    let (width, height, channels) = match naxis {
-        0 => bail!("Primary HDU has no image data (NAXIS = 0); images in extensions are not supported."),
-        2 => (header.axis(1)?, header.axis(2)?, 1),
+    // The primary image, else the first image extension (plain or tile-compressed).
+    let (hdu, bitpix, naxes) = fits
+        .iter()
+        .find_map(|hdu| match &hdu.info {
+            HduInfo::Primary { bitpix, naxes } | HduInfo::Image { bitpix, naxes }
+                if !naxes.is_empty() =>
+            {
+                Some((hdu, *bitpix, naxes.as_slice()))
+            }
+            HduInfo::CompressedImage {
+                zbitpix, znaxes, ..
+            } => Some((hdu, *zbitpix, znaxes.as_slice())),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            XisfError("No image found in the primary HDU or in an image extension.".into())
+        })?;
+    // Keywords come from the image's own HDU, then (for an extension) the primary.
+    let header = Header {
+        image: &hdu.cards,
+        primary: (!std::ptr::eq(hdu, primary)).then_some(primary.cards.as_slice()),
+    };
+
+    let axis = |n: usize| -> Result<u32> {
+        u32::try_from(naxes[n - 1])
+            .map_err(|_| XisfError(format!("NAXIS{n} = {} is too large.", naxes[n - 1])))
+    };
+    let (width, height, channels) = match naxes.len() {
+        2 => (axis(1)?, axis(2)?, 1),
         3 => {
-            let c = header.axis(3)?;
+            let c = axis(3)?;
             if c != 1 && c != 3 {
                 bail!("Unsupported NAXIS3 = {c} (only 1 or 3 channel images are handled).");
             }
-            (header.axis(1)?, header.axis(2)?, c)
+            (axis(1)?, axis(2)?, c)
         }
         n => bail!("Unsupported NAXIS = {n} (only 2-D images and 3-plane RGB are handled)."),
     };
@@ -73,17 +103,11 @@ pub fn parse(bytes: &[u8]) -> Result<XisfImageData> {
         .and_then(|n| n.checked_mul(channels as usize))
         .ok_or_else(|| XisfError("Image dimensions overflow".into()))?;
     let data_len = count * bytes_per_sample;
-    let data = bytes
-        .get(header.data_offset..header.data_offset + data_len)
-        .ok_or_else(|| {
-            XisfError(format!(
-                "Pixel data truncated: need {data_len} bytes after the header, file has {}.",
-                bytes.len().saturating_sub(header.data_offset)
-            ))
-        })?;
+    let data = image_bytes(bytes, hdu, data_len)?;
+    let data = &data[..];
 
-    let bzero = header.float("BZERO").unwrap_or(0.0);
-    let bscale = header.float("BSCALE").unwrap_or(1.0);
+    let bzero = header.image_float("BZERO").unwrap_or(0.0);
+    let bscale = header.image_float("BSCALE").unwrap_or(1.0);
     let scaled = bzero != 0.0 || bscale != 1.0;
 
     // FITS stores the first row at the *bottom* of the image unless the
@@ -173,110 +197,100 @@ fn flip_rows(data: &[u8], w: usize, h: usize, c: usize, bps: usize, flip: bool) 
     out
 }
 
-/// The primary header: keyword -> raw value text (comment stripped).
-struct Header {
-    cards: Vec<(String, String)>,
-    /// Byte offset of the data unit (header padded to a 2880-byte block).
-    data_offset: usize,
+/// The pixel bytes of an image HDU, big-endian as stored in a plain FITS
+/// data unit; a tile-compressed image is decompressed into that layout.
+fn image_bytes<'a>(bytes: &'a [u8], hdu: &Hdu, data_len: usize) -> Result<Cow<'a, [u8]>> {
+    if matches!(hdu.info, HduInfo::CompressedImage { .. }) {
+        let pixels = read_image_data(bytes, hdu)
+            .map_err(|e| XisfError(format!("Cannot decompress image: {e}")))?;
+        let mut data = serialize_image(&pixels);
+        data.truncate(data_len);
+        return Ok(Cow::Owned(data));
+    }
+    bytes
+        .get(hdu.data_start..hdu.data_start + data_len)
+        .map(Cow::Borrowed)
+        .ok_or_else(|| {
+            XisfError(format!(
+                "Pixel data truncated: need {data_len} bytes after the header, file has {}.",
+                bytes.len().saturating_sub(hdu.data_start)
+            ))
+        })
 }
 
-impl Header {
-    fn parse(bytes: &[u8]) -> Result<Header> {
-        let mut cards = Vec::new();
-        let mut pos = 0;
-        loop {
-            let Some(card) = bytes.get(pos..pos + CARD) else {
-                bail!("Header has no END card.");
-            };
-            pos += CARD;
-            let key = String::from_utf8_lossy(&card[..8]).trim_end().to_string();
-            if key == "END" {
-                break;
-            }
-            // Only "KEY     = value / comment" cards carry values; COMMENT,
-            // HISTORY, CONTINUE and blank cards are ignored.
-            if &card[8..10] == b"= " {
-                let value = strip_comment(&String::from_utf8_lossy(&card[10..]));
-                cards.push((key, value));
-            }
-        }
-        let data_offset = pos.div_ceil(BLOCK) * BLOCK;
-        Ok(Header { cards, data_offset })
-    }
+/// Header keywords of the image HDU, falling back to the primary header when
+/// the image is in an extension.
+struct Header<'a> {
+    image: &'a [Card],
+    primary: Option<&'a [Card]>,
+}
 
-    fn get(&self, key: &str) -> Option<&str> {
-        self.cards
+impl Header<'_> {
+    fn find(cards: &[Card], key: &str) -> Option<Value> {
+        cards
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+            .find(|c| c.keyword_str() == key && c.value.is_some())
+            .and_then(|c| c.value.clone())
     }
 
-    fn bool(&self, key: &str) -> Option<bool> {
-        match self.get(key)? {
-            "T" => Some(true),
-            "F" => Some(false),
+    fn get(&self, key: &str) -> Option<Value> {
+        Self::find(self.image, key).or_else(|| Self::find(self.primary?, key))
+    }
+
+    /// A number from the image HDU only (BZERO / BSCALE never carry over).
+    fn image_float(&self, key: &str) -> Option<f64> {
+        match Self::find(self.image, key)? {
+            Value::Integer(v) => Some(v as f64),
+            Value::Float(v) => Some(v),
             _ => None,
         }
     }
 
-    fn int(&self, key: &str) -> Option<i64> {
-        self.get(key)?.parse().ok()
-    }
-
-    fn float(&self, key: &str) -> Option<f64> {
-        // FITS allows Fortran-style 'D' exponents.
-        self.get(key)?.replace(['D', 'd'], "E").parse().ok()
-    }
-
-    /// Any value as text: strings unquoted, numbers as written.
+    /// Any value as text: strings unquoted, numbers and logicals as FITS text.
     fn value(&self, key: &str) -> Option<String> {
-        let v = self.get(key)?;
-        if v.starts_with('\'') {
-            self.string(key)
-        } else {
-            Some(v.trim().to_string())
+        match self.get(key)? {
+            Value::String(s) => Some(s.trim_end().to_string()),
+            Value::Integer(v) => Some(v.to_string()),
+            Value::Float(v) => Some(v.to_string()),
+            Value::Logical(b) => Some(if b { "T" } else { "F" }.to_string()),
+            _ => None,
         }
         .filter(|s| !s.is_empty())
     }
 
-    /// A quoted string value with the quotes removed and '' unescaped.
+    /// A string value, trailing blanks removed.
     fn string(&self, key: &str) -> Option<String> {
-        let v = self.get(key)?;
-        let inner = v.strip_prefix('\'')?.strip_suffix('\'').unwrap_or(v);
-        Some(inner.replace("''", "'").trim_end().to_string())
-    }
-
-    fn axis(&self, n: u32) -> Result<u32> {
-        let key = format!("NAXIS{n}");
-        match self.int(&key) {
-            Some(v) if v >= 0 => Ok(v as u32),
-            Some(v) => bail!("{key} = {v} is negative."),
-            None => bail!("{key} missing."),
+        match self.get(key)? {
+            Value::String(s) => Some(s.trim_end().to_string()),
+            _ => None,
         }
     }
 }
 
-/// Drop the "/ comment" part of a value field, respecting quoted strings.
-fn strip_comment(field: &str) -> String {
-    let field = field.trim();
-    if let Some(rest) = field.strip_prefix('\'') {
-        // Find the closing quote, skipping '' escapes.
-        let b = rest.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'\'' {
-                if b.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                return field[..i + 2].to_string();
-            }
-            i += 1;
-        }
-        return field.to_string();
-    }
-    match field.find('/') {
-        Some(idx) => field[..idx].trim().to_string(),
-        None => field.to_string(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fitsio_pure::image_writer::ImageWriter;
+
+    #[test]
+    fn image_extension_inherits_primary_keywords() {
+        let object = Card::new("OBJECT", Value::String("M 13".into())).unwrap();
+        let primary = ImageWriter::primary(Vec::new(), 8, &[], &[object])
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut ext = ImageWriter::image_extension(primary, 16, &[2, 2], &[]).unwrap();
+        ext.write_samples(&[1i16, 2, 3, 4]).unwrap();
+        let img = parse(&ext.finish().unwrap()).unwrap();
+
+        assert_eq!((img.width, img.height, img.channels), (2, 2, 1));
+        assert_eq!(img.object.as_deref(), Some("M 13"));
+        // Signed 16-bit converts to f32, rows flipped to top-down.
+        let px: Vec<f32> = img
+            .raw_data
+            .chunks(4)
+            .map(|b| f32::from_be_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(px, [3.0, 4.0, 1.0, 2.0]);
     }
 }
